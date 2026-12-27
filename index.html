@@ -233,6 +233,10 @@ dialog::backdrop{background:rgba(91,70,48,.35)}
       <div class="card"><h2>🎯 Mục tiêu</h2><p class="small">Ngày thi, target riêng cho Listening, Reading, Writing, Speaking và loại Reading.</p><button class="btn" data-goal>Chỉnh mục tiêu</button></div>
       <div class="card"><h2>💾 Sao lưu dữ liệu</h2><p class="small">Dữ liệu nằm trong trình duyệt này. Xuất file JSON thường xuyên để phòng mất nha.</p>
         <div class="actions" style="margin:0"><button class="btn" id="exportBtn">⬇ Xuất JSON</button><button class="btn ghost" id="importBtn">⬆ Nhập JSON</button><input type="file" id="file" accept=".json,application/json" hidden></div></div>
+      <div class="card"><h2>☁️ Đồng bộ Supabase</h2><p class="small">Tự kết nối khi mở website, không cần đăng nhập. Lưu ý: dữ liệu ở chế độ công khai, người khác có thể truy cập và sửa qua API.</p>
+        <div class="grid2" style="margin-top:12px"><label class="full">Project URL<input id="cloudUrl" type="url" readonly autocomplete="off"></label><label class="full">Khóa kết nối đã được cài sẵn<input id="cloudKey" type="password" readonly autocomplete="off"></label></div>
+        <div class="actions"><button class="btn" id="cloudConnect">Kết nối ☁️</button><button class="btn ghost" id="cloudFetch">Tải từ cloud</button><button class="btn ghost" id="cloudPush">Gửi lên cloud</button></div><p class="small" id="cloudStatus" role="status" style="margin-top:10px">Chưa kết nối cloud. Dữ liệu vẫn được lưu trên máy.</p>
+      </div>
       <div class="card"><h2>🧪 Dữ liệu mẫu</h2><p class="small">Xem thử app khi có dữ liệu. Xoá mẫu không ảnh hưởng bài thật của bạn.</p>
         <div class="actions" style="margin:0"><button class="btn ghost" data-demo>Thêm mẫu</button><button class="btn pink" id="clearDemo">Xoá mẫu</button></div></div>
       <div class="card"><h2>ℹ️ Cách tính điểm</h2><p class="small">Quy đổi /40 là bảng ước tính phổ biến, điểm thật có thể lệch nhẹ giữa các đề. Band Writing tính từ 4 tiêu chí được làm tròn xuống mốc 0.5. Writing gộp = (Task 1 + 2 × Task 2) / 3.</p></div>
@@ -315,6 +319,11 @@ function clean(raw){
   }
   return s;
 }
+// Cấu hình công khai được lưu tại chính trình duyệt; KHÔNG nhập secret/service_role key.
+const CLOUD_CONFIG_KEY='vitIelts.cloudConfig.v1', CLOUD_DIRTY_KEY='vitIelts.cloudDirty.v1';
+let cloudConfig=null, cloudReady=false, cloudDirty=false, cloudSyncTimer=null, cloudBusy=false, cloudVersion=null;
+const BUILTIN_CLOUD_CONFIG={url:'https://hpjfpqmhoertdzdefpnl.supabase.co',key:'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImhwamZwcW1ob2VydGR6ZGVmcG5sIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTgyMTI4NDIsImV4cCI6MjExMzc4ODg0Mn0.VAqyHGTnNiKi_MCn7PlPtlHh6UbfUKmN1D_MiuCR7c0'};
+try { cloudConfig=BUILTIN_CLOUD_CONFIG; cloudDirty=localStorage.getItem(CLOUD_DIRTY_KEY)==='1' }catch(_){cloudConfig=BUILTIN_CLOUD_CONFIG}
 let state=defaults(), canSave=true;
 try{
   const saved=localStorage.getItem(KEY);
@@ -322,8 +331,80 @@ try{
   localStorage.setItem(KEY+'.test','1');localStorage.removeItem(KEY+'.test');
 }catch(e){canSave=false;$('#storageWarn').hidden=false}
 function save(){
-  if(!canSave)return;
-  try{localStorage.setItem(KEY,JSON.stringify(state))}catch(e){$('#storageWarn').hidden=false}
+  try{if(canSave)localStorage.setItem(KEY,JSON.stringify(state))}catch(e){$('#storageWarn').hidden=false}
+  if(cloudReady){setCloudDirty(true);scheduleCloudSync()}
+}
+
+// ---------- Supabase REST: public access, single shared record ----------
+function cloudStatus(message){const el=$('#cloudStatus');if(el)el.textContent=message}
+function setCloudDirty(v){cloudDirty=v;try{localStorage.setItem(CLOUD_DIRTY_KEY,v?'1':'0')}catch(_){}}
+function cloudHeaders(){return {'apikey':cloudConfig.key,...(cloudConfig.key.startsWith('eyJ')?{'Authorization':'Bearer '+cloudConfig.key}:{}),'Content-Type':'application/json'}}
+async function cloudRequest(method, query='', payload, extra={}){
+  const res=await fetch(cloudConfig.url+'/rest/v1/vit_ielts_public_store'+query,{method,headers:{...cloudHeaders(),...extra},...(payload===undefined?{}:{body:JSON.stringify(payload)})});
+  if(!res.ok)throw new Error('HTTP '+res.status+': '+(await res.text()).slice(0,250));
+  if(res.status===204)return null;
+  const body=await res.text();return body?JSON.parse(body):null;
+}
+async function cloudRead(){
+  const rows=await cloudRequest('GET','?id=eq.main&select=data,updated_at');
+  return rows&&rows[0]||null;
+}
+function renderAll(){renderHome();renderList();renderDiary();renderWords()}
+async function syncToCloud(force=false){
+  if(!cloudConfig||!cloudReady||cloudBusy)return;
+  cloudBusy=true;clearTimeout(cloudSyncTimer);
+  try{
+    const snapshot=JSON.stringify(state);
+    const stamp=new Date().toISOString();
+    if(cloudVersion===null){
+      // Chỉ khởi tạo bản cloud sau khi đã xác nhận cloud chưa có dữ liệu.
+      const inserted=await cloudRequest('POST','?on_conflict=id',{id:'main',data:JSON.parse(snapshot),updated_at:stamp},{'Prefer':'resolution=ignore-duplicates,return=representation'});
+      if(!Array.isArray(inserted)||inserted.length!==1)throw new Error('Cloud đã có dữ liệu từ thiết bị khác. Hãy tải dữ liệu cloud trước, tránh ghi đè.');
+    }else{
+      // Kiểm tra phiên bản để không âm thầm ghi đè thay đổi từ thiết bị khác.
+      const filter='?id=eq.main&updated_at=eq.'+encodeURIComponent(cloudVersion);
+      const rows=await cloudRequest('PATCH',filter,{data:JSON.parse(snapshot),updated_at:stamp},{'Prefer':'return=representation'});
+      if(!Array.isArray(rows)||rows.length!==1)throw new Error('Xung đột: cloud đã đổi trên thiết bị khác. Hãy xuất JSON dự phòng trước khi tải lại.');
+    }
+    cloudVersion=stamp;
+    if(JSON.stringify(state)===snapshot)setCloudDirty(false);
+    cloudStatus(cloudDirty?'☁️ Đang lưu thay đổi mới…':'☁️ Đã đồng bộ lên Supabase');
+  }catch(e){setCloudDirty(true);cloudStatus('⚠️ Chưa đồng bộ: '+e.message)}
+  finally{cloudBusy=false;if(cloudDirty&&!cloudSyncTimer)cloudStatus('⚠️ Còn thay đổi trên máy cần đồng bộ. Bấm “Gửi lên cloud” để thử lại.')}
+}
+function scheduleCloudSync(){clearTimeout(cloudSyncTimer);cloudSyncTimer=setTimeout(()=>{cloudSyncTimer=null;syncToCloud()},900)}
+async function loadFromCloud(){
+  if(!cloudConfig)return cloudStatus('Điền Project URL và publishable key trước nha.');
+  if(cloudDirty){cloudStatus('⚠️ Có dữ liệu trên máy chưa đồng bộ. Xuất JSON trước nếu cần và bấm “Gửi lên cloud”.');return}
+  if(cloudBusy)return;
+  cloudBusy=true;
+  try{
+    const remote=await cloudRead();
+    cloudVersion=remote?.updated_at||null;
+    if(remote){state=clean(remote.data);if(canSave)localStorage.setItem(KEY,JSON.stringify(state));renderAll();cloudStatus('☁️ Đã tải dữ liệu từ Supabase')}
+    else cloudStatus('☁️ Cloud chưa có dữ liệu. Bấm “Gửi lên cloud” để tải dữ liệu máy lên.');
+    cloudReady=true;
+  }catch(e){cloudReady=false;cloudStatus('⚠️ Không tải được cloud: '+e.message)}
+  finally{cloudBusy=false}
+}
+async function connectCloud(){
+  const url=$('#cloudUrl').value.trim().replace(/\/+$/,'');
+  const key=$('#cloudKey').value.trim();
+  if(!/^https:\/\/[a-z0-9-]+\.supabase\.co$/i.test(url)||!key){cloudStatus('Kiểm tra Project URL và publishable key nha.');return}
+  cloudConfig={url,key};try{localStorage.setItem(CLOUD_CONFIG_KEY,JSON.stringify(cloudConfig))}catch(_){ }
+  cloudReady=false;cloudVersion=null;
+  if(cloudDirty){cloudStatus('⚠️ Có dữ liệu trên máy đang chờ gửi. Xuất JSON trước, rồi bấm “Gửi lên cloud” khi sẵn sàng.');return}
+  await loadFromCloud();
+}
+async function uploadCloud(){
+  if(!cloudConfig)return cloudStatus('Kết nối cloud trước nha.');
+  if(cloudBusy)return;
+  try{
+    const remote=await cloudRead();
+    if(remote&&cloudVersion!==remote.updated_at){cloudStatus('⚠️ Cloud đã thay đổi ở thiết bị khác. Xuất JSON trước khi quyết định ghi đè.');return}
+    cloudReady=true;cloudVersion=remote?.updated_at||null;
+    setCloudDirty(true);await syncToCloud();
+  }catch(e){cloudStatus('⚠️ '+e.message)}
 }
 
 let toastT;
@@ -585,6 +666,13 @@ $('#fBand').onchange=()=>{if(skill[0]!=='W'){manualBand=$('#fBand').value!=='';a
 $$('.cr').forEach(s=>s.onchange=autoBand);
 $('#cancelBtn').onclick=()=>{const to=editId?'history':'home';editId=null;show(to)};
 $('#filter').onchange=renderList;$('#search').oninput=renderList;$('#range').onchange=renderChart;
+$('#cloudUrl').value=cloudConfig?.url||'';
+$('#cloudKey').value=cloudConfig?.key||'';
+$('#cloudConnect').onclick=connectCloud;
+$('#cloudFetch').onclick=loadFromCloud;
+$('#cloudPush').onclick=uploadCloud;
+if(cloudConfig&&!cloudDirty)loadFromCloud();
+else if(cloudDirty)cloudStatus('⚠️ Có dữ liệu cục bộ chưa đồng bộ. Hãy xuất JSON dự phòng trước khi tiếp tục.');
 $('#exportBtn').onclick=exportData;
 $('#importBtn').onclick=()=>$('#file').click();
 $('#file').onchange=e=>{if(e.target.files[0])importData(e.target.files[0]);e.target.value=''};
